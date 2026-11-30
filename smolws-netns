@@ -1,0 +1,72 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# smolws-netns up|down: network namespace "smolws" whose only exit is the WireGuard
+# interface (SMOLWS_VPN_IF, default wg0). Anything not leaving via the VPN is dropped (kill switch),
+# including LAN, host services and Tailscale. Workspaces started by smolws run inside it.
+set -eu
+
+NS=smolws
+HOST_IF=smolws0
+VPN_IF="${SMOLWS_VPN_IF:-wg0}"
+HOST_IP=10.200.0.1
+NS_IP=10.200.0.2
+MTU=1420 # WireGuard MTU, so guest TCP never needs fragmentation through the tunnel
+
+up() {
+	[ -e "/run/netns/$NS" ] || ip netns add "$NS"
+	if ! ip link show "$HOST_IF" >/dev/null 2>&1; then
+		ip link add "$HOST_IF" mtu "$MTU" type veth peer name eth0 mtu "$MTU" netns "$NS"
+		ip addr add "$HOST_IP/30" dev "$HOST_IF"
+		ip link set "$HOST_IF" up
+		ip -n "$NS" addr add "$NS_IP/30" dev eth0
+		ip -n "$NS" link set lo up
+		ip -n "$NS" link set eth0 up
+		ip -n "$NS" route add default via "$HOST_IP"
+	fi
+	ip netns exec "$NS" sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6'
+	echo 1 > /proc/sys/net/ipv4/ip_forward
+
+	mkdir -p "/etc/netns/$NS"
+	printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "/etc/netns/$NS/resolv.conf"
+
+	# Kill switch + NAT in our own table. A drop here is final for every other table.
+	nft -f - <<EOF
+table inet smolws
+delete table inet smolws
+table inet smolws {
+	chain input {
+		type filter hook input priority -10; policy accept;
+		iifname "$HOST_IF" drop
+	}
+	chain forward {
+		type filter hook forward priority -10; policy accept;
+		iifname "$HOST_IF" oifname != "$VPN_IF" drop
+		oifname "$HOST_IF" iifname != "$VPN_IF" drop
+	}
+	chain postrouting {
+		type nat hook postrouting priority 100; policy accept;
+		iifname "$HOST_IF" oifname "$VPN_IF" masquerade
+	}
+}
+EOF
+	# The iptables FORWARD policy is DROP (Docker); allow just the VPN path through it.
+	iptables -C FORWARD -i "$HOST_IF" -o "$VPN_IF" -j ACCEPT 2>/dev/null ||
+		iptables -I FORWARD 1 -i "$HOST_IF" -o "$VPN_IF" -j ACCEPT
+	iptables -C FORWARD -i "$VPN_IF" -o "$HOST_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null ||
+		iptables -I FORWARD 1 -i "$VPN_IF" -o "$HOST_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+}
+
+down() {
+	iptables -D FORWARD -i "$HOST_IF" -o "$VPN_IF" -j ACCEPT 2>/dev/null || true
+	iptables -D FORWARD -i "$VPN_IF" -o "$HOST_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+	nft delete table inet smolws 2>/dev/null || true
+	ip link del "$HOST_IF" 2>/dev/null || true
+	ip netns del "$NS" 2>/dev/null || true
+	rm -rf "/etc/netns/$NS"
+}
+
+case "${1:-}" in
+	up) up ;;
+	down) down ;;
+	*) echo "usage: $0 up|down" >&2; exit 2 ;;
+esac

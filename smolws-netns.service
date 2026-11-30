@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=smolws VPN-only network namespace for smolvm workspaces
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/smolws-netns up
+ExecStop=/usr/local/sbin/smolws-netns down
+
+[Install]
+WantedBy=multi-user.target

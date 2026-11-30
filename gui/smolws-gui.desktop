@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=smolws
+GenericName=Workspace manager
+Comment=Encrypted, VPN-only smolvm workspaces
+Exec=smolws-gui
+Icon=computer
+Terminal=false
+Categories=System;
+Keywords=vm;microvm;smolvm;vault;

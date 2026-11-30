@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# smolws: smolvm microVM workspaces whose entire state lives in a LUKS2-encrypted vault file.
+#
+#   smolws [-V VAULT] COMMAND  every command works on one vault (default: "default")
+#   smolws vaults             list vaults, sizes, locked/unlocked
+#   smolws init [SIZE]        create the vault (default 40G), asks for a new passphrase
+#   smolws unlock             open + mount the vault (asks for the passphrase)
+#   smolws lock               stop all workspaces, unmount, close the vault
+#   smolws status             vault state, size, workspaces
+#   smolws grow +SIZE|SIZE    enlarge an unlocked vault (e.g. +10G or 60G), VMs may keep running;
+#                             asks for the passphrase and checks it before changing anything
+#   smolws passwd             change the vault passphrase
+#   smolws new NAME [ARGS..]  create a workspace (default image debian:trixie, no network);
+#                             extra ARGS go to `smolvm machine create` (e.g. --net, --mem 4096);
+#                             --net uses virtio-net and --auto-ports unless told otherwise
+#   smolws shell NAME         start NAME if needed and open a bash login shell as root in /root
+#                             (every start runs the guest's /etc/rc.local, if executable)
+#   smolws forward NAME HOSTPORT[:VMPORT]
+#                             expose a VM port on the host's 127.0.0.1 only (foreground, Ctrl+C)
+#   smolws gui NAME [-p PORT] CMD [ARGS..]
+#                             run a GUI program in NAME with its windows on the host's X display
+#                             (ssh -X as root over a running `forward NAME PORT` to guest :22,
+#                             default PORT 2222); e.g. smolws gui dev xterm
+#   smolws md NAME [-p PORT] [PATH]
+#                             render a markdown file or folder in NAME (relative to /root) with
+#                             go-grip and open it in the host browser (default PORT 6419, Ctrl+C)
+#   smolws capture NAME [-i IFACE] [FILTER..]
+#                             live capture of a guest interface (default eth0; lo, any, ...) into
+#                             Wireshark; with stdout redirected, writes the pcap there instead
+#   smolws SUBCMD ARGS..      any other `smolvm machine` subcommand, run against the vault
+#                             (ls, start, stop, exec, cp, rm, update, checkpoint, ...)
+#   Workspaces always run in the "smolws" network namespace (smolws-netns.service): with --net
+#   their only route is the WireGuard VPN; LAN, host, Tailscale and non-VPN egress are dropped.
+set -euo pipefail
+
+ROOT="${SMOLWS_HOME:-$HOME/.local/share/smolws}"
+DEFAULT_IMAGE="${SMOLWS_IMAGE:-debian:trixie}"
+
+# Vault layout: "default" lives directly in $ROOT (vault.img, mnt/), any other vault NAME in
+# $ROOT/vaults/NAME. Each gets its own dm-crypt mapping so several can be unlocked at once.
+use_vault() {
+	VAULT="$1"
+	[[ "$VAULT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "invalid vault name: '$VAULT' (letters, digits, _ and -)"
+	if [ "$VAULT" = default ]; then BASE="$ROOT"; else BASE="$ROOT/vaults/$VAULT"; fi
+	MAPPER="smolws-$(id -un)"
+	[ "$VAULT" = default ] || MAPPER="$MAPPER-$VAULT"
+	# A non-standard SMOLWS_HOME must never share dm names with the standard vaults.
+	[ "$ROOT" = "$HOME/.local/share/smolws" ] ||
+		MAPPER="$MAPPER-$(printf '%s' "$ROOT" | sha256sum | cut -c1-8)"
+	IMG="$BASE/vault.img"
+	MNT="$BASE/mnt"
+	STATE="$MNT/state"
+	DEV="/dev/mapper/$MAPPER"
+	CMD="smolws"
+	[ "$VAULT" = default ] || CMD="smolws -V $VAULT"
+}
+
+# smolvm keeps its own agent rootfs (shipped by the installer, not user data) in the default
+# data dir; point it there explicitly because --state-dir would otherwise look inside the vault.
+export SMOLVM_AGENT_ROOTFS="${SMOLVM_AGENT_ROOTFS:-$HOME/.local/share/smolvm/agent-rootfs}"
+
+die() { echo "smolws: $*" >&2; exit 1; }
+# Open only if the dm device exists *and* is backed by this vault's file, so a name clash can
+# never make us close or reuse someone else's mapping.
+is_open() {
+	[ -e "$DEV" ] || return 1
+	local dm backing
+	dm="$(basename "$(readlink -f "$DEV")")"
+	backing="$(cat /sys/block/"$dm"/slaves/*/loop/backing_file 2>/dev/null)"
+	[ "$backing" = "$(realpath -m "$IMG")" ] || die "$DEV is in use by another file ($backing)"
+}
+is_mounted() { mountpoint -q "$MNT"; }
+need_unlocked() {
+	[ -e "$IMG" ] || die "no vault '$VAULT'; create it with: $CMD init [SIZE]"
+	is_mounted || die "vault '$VAULT' is locked; run: $CMD unlock"
+}
+NETNS=smolws
+
+# Subcommands that spawn the VM process; that process must live in the VPN-only namespace.
+# Everything else (exec, shell, stop, ls, ...) talks to an already running VM.
+vm() {
+	local sub="$1"; shift
+	case "$sub" in
+		start | run | resume | branch | fork | monitor)
+			[ -e "/run/netns/$NETNS" ] || die "VPN namespace missing; run: sudo systemctl start smolws-netns"
+			sudo ip netns exec "$NETNS" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+				env HOME="$HOME" PATH="$PATH" USER="$USER" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+				SMOLVM_AGENT_ROOTFS="$SMOLVM_AGENT_ROOTFS" \
+				smolvm machine "$sub" --state-dir "$STATE" "$@"
+			[ "$sub" = start ] && boot_hook "$@"
+			;;
+		*) smolvm machine "$sub" --state-dir "$STATE" "$@" ;;
+	esac
+}
+
+# Image machines have no init system, so nothing in the guest starts on boot. After a start, run
+# the guest's /etc/rc.local (as root) if it exists and is executable; daemons it launches survive.
+# A failing hook only warns: the VM itself is up.
+boot_hook() {
+	local name="${SMOLVM_MACHINE_NAME:-}"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			-n | --name) name="${2:-}"; shift ;;
+			--name=*) name="${1#--name=}" ;;
+		esac
+		shift
+	done
+	[ -n "$name" ] || return 0
+	smolvm machine exec --state-dir "$STATE" --name "$name" -u root -- \
+		sh -c 'if [ -x /etc/rc.local ]; then /etc/rc.local; fi' ||
+		echo "smolws: warning: /etc/rc.local failed in '$name'" >&2
+}
+
+cmd_init() {
+	local size="${1:-40G}"
+	[ -e "$IMG" ] && die "vault already exists: $IMG"
+	[ -e "$DEV" ] && die "$DEV already exists; another vault uses this name"
+	[ -x /usr/sbin/cryptsetup ] || command -v cryptsetup >/dev/null || die "cryptsetup missing: sudo apt install cryptsetup"
+	local pass pass2
+	if [ -t 0 ]; then
+		read -rsp "New vault passphrase: " pass; echo
+		read -rsp "Repeat passphrase: " pass2; echo
+		[ "$pass" = "$pass2" ] || die "passphrases differ"
+	else
+		IFS= read -r pass || [ -n "$pass" ]
+	fi
+	[ -n "$pass" ] || die "empty passphrase"
+	mkdir -p "$BASE" "$MNT"
+	chmod 700 "$ROOT" "$BASE"
+	# Roll back a half-created vault so a failed init can simply be re-run.
+	trap 'is_mounted && sudo umount "$MNT"; is_open && sudo cryptsetup close "$MAPPER"; rm -f "$IMG"' ERR
+	fallocate -l "$size" "$IMG"
+	chmod 600 "$IMG"
+	printf '%s' "$pass" | sudo cryptsetup luksFormat --type luks2 --batch-mode --key-file=- "$IMG"
+	printf '%s' "$pass" | sudo cryptsetup open --key-file=- "$IMG" "$MAPPER"
+	unset pass pass2
+	sudo mkfs.ext4 -q -L smolws "$DEV"
+	sudo mount "$DEV" "$MNT"
+	sudo chown "$(id -u):$(id -g)" "$MNT"
+	chmod 700 "$MNT"
+	mkdir -p "$STATE"
+	trap - ERR
+	echo "Vault '$VAULT' created and unlocked at $MNT ($size)."
+}
+
+cmd_unlock() {
+	[ -e "$IMG" ] || die "no vault '$VAULT'; run: $CMD init [SIZE]"
+	is_open || sudo cryptsetup open "$IMG" "$MAPPER"
+	is_mounted || sudo mount "$DEV" "$MNT"
+	echo "Vault '$VAULT' unlocked."
+}
+
+cmd_lock() {
+	if is_mounted; then
+		local name
+		for name in $(vm ls -q 2>/dev/null); do
+			vm stop --name "$name" >/dev/null 2>&1 || true
+		done
+		sudo umount "$MNT"
+	fi
+	is_open && sudo cryptsetup close "$MAPPER"
+	echo "Vault '$VAULT' locked."
+}
+
+cmd_status() {
+	if [ ! -e "$IMG" ]; then echo "vault '$VAULT': none ($CMD init)"; return; fi
+	if is_mounted; then
+		echo "vault '$VAULT': unlocked ($(df -h --output=used,size "$MNT" | tail -1 | awk '{print $1" used of "$2}'))"
+		vm ls
+	else
+		echo "vault '$VAULT': locked ($IMG)"
+	fi
+}
+
+cmd_vaults() {
+	local d name state used
+	printf '%-16s %-9s %8s %8s  %s\n' VAULT STATE SIZE USED PATH
+	for d in "$ROOT" "$ROOT"/vaults/*; do
+		[ -e "$d/vault.img" ] || continue
+		if [ "$d" = "$ROOT" ]; then name=default; else name="${d##*/}"; fi
+		if mountpoint -q "$d/mnt"; then
+			state=unlocked
+			used="$(df -h --output=used "$d/mnt" | tail -1 | tr -d ' ')"
+		else
+			state=locked used=-
+		fi
+		printf '%-16s %-9s %8s %8s  %s\n' "$name" "$state" \
+			"$(numfmt --to=iec "$(stat -c %s "$d/vault.img")")" "$used" "$d/vault.img"
+	done
+}
+
+cmd_grow() {
+	[ $# -eq 1 ] || die "usage: $CMD grow +SIZE|SIZE   (e.g. +10G or 60G)"
+	need_unlocked
+	local cur new avail loop pass
+	cur="$(stat -c %s "$IMG")"
+	case "$1" in
+		+*) new=$((cur + $(numfmt --from=iec "${1#+}"))) ;;
+		*) new="$(numfmt --from=iec "$1")" ;;
+	esac
+	[ "$new" -gt "$cur" ] || die "new size must exceed the current $(numfmt --to=iec "$cur"); shrinking is not supported"
+	avail="$(df --output=avail -B1 "$BASE" | tail -1)"
+	[ $((new - cur)) -lt "$avail" ] || die "host has only $(numfmt --to=iec "$avail") free"
+	loop="$(sudo cryptsetup status "$MAPPER" | awk '$1 == "device:" { print $2 }')"
+	[ -n "$loop" ] || die "cannot find the loop device behind $MAPPER"
+	# LUKS2 keeps the volume key in the kernel keyring, so resizing the mapping needs the
+	# passphrase. Check it before touching the file: failing after fallocate would leave a
+	# bigger file whose new space neither the encryption nor the filesystem ever uses.
+	if [ -t 0 ]; then
+		read -rsp "Passphrase of vault '$VAULT': " pass; echo
+	else
+		IFS= read -r pass || true # EOF without a newline still yields what was sent
+	fi
+	[ -n "$pass" ] || die "empty passphrase"
+	printf '%s' "$pass" | sudo cryptsetup open --test-passphrase --key-file=- "$IMG" ||
+		die "wrong passphrase; vault '$VAULT' unchanged"
+	fallocate -l "$new" "$IMG"
+	sudo losetup -c "$loop"
+	if ! printf '%s' "$pass" | sudo cryptsetup resize --key-file=- "$MAPPER"; then
+		# The mapping kept its old size, so nothing uses the new tail yet: hand it back.
+		truncate -s "$cur" "$IMG"
+		sudo losetup -c "$loop"
+		die "cryptsetup resize failed; vault '$VAULT' left at $(numfmt --to=iec "$cur")"
+	fi
+	unset pass
+	sudo resize2fs "$DEV" >/dev/null 2>&1 || die "resize2fs failed on $DEV; retry with: sudo resize2fs $DEV"
+	echo "Vault '$VAULT' grown to $(numfmt --to=iec "$new") ($(df -h --output=size "$MNT" | tail -1 | tr -d ' ') usable)."
+}
+
+cmd_passwd() {
+	[ -e "$IMG" ] || die "no vault '$VAULT'"
+	echo "Enter the current passphrase, then the new one twice."
+	sudo cryptsetup luksChangeKey "$IMG"
+	echo "Passphrase of vault '$VAULT' changed."
+}
+
+cmd_new() {
+	[ $# -ge 1 ] || die "usage: smolws new NAME [smolvm create args]"
+	need_unlocked
+	local name="$1"; shift
+	local args=("$@") has_image=0 has_net=0 has_backend=0 has_auto=0 a
+	for a in "${args[@]}"; do
+		case "$a" in
+			-I | --image | --image=* | --from | --from=*) has_image=1 ;;
+			--net | --network | --network=*) has_net=1 ;;
+			--net-backend | --net-backend=*) has_backend=1 ;;
+			--auto-ports | --no-auto-ports | --auto-ports-exclude | --auto-ports-exclude=*) has_auto=1 ;;
+		esac
+	done
+	[ "$has_image" = 1 ] || args=(--image "$DEFAULT_IMAGE" "${args[@]}")
+	if [ "$has_net" = 1 ]; then
+		# virtio-net gives a real eth0, ICMP, and enforced --allow-host/--allow-cidr lists (TSI has none).
+		[ "$has_backend" = 1 ] || args+=(--net-backend virtio-net)
+		# Listening guest ports appear on the namespace's own loopback only; `smolws forward`
+		# is what makes one reachable from the host.
+		[ "$has_auto" = 1 ] || args+=(--auto-ports)
+	fi
+	vm create --name "$name" "${args[@]}"
+}
+
+# Host 127.0.0.1:HOSTPORT -> unix socket -> (inside the VPN namespace) 127.0.0.1:VMPORT, where
+# smolvm publishes the guest port (--auto-ports or -p). Both relays run as the user; root is only
+# used to enter the namespace. The socket lives in the 0700 runtime dir.
+cmd_forward() {
+	[ $# -eq 2 ] || die "usage: $CMD forward NAME HOSTPORT[:VMPORT]"
+	need_unlocked
+	local name="$1" hp="${2%%:*}" vp="${2#*:}"
+	[[ "$hp" =~ ^[0-9]+$ && "$vp" =~ ^[0-9]+$ ]] || die "ports must be numbers: $2"
+	vm status --name "$name" 2>/dev/null | grep -q ': running' || die "workspace '$name' is not running"
+	FWD_SOCK="" FWD_PID=""
+	trap fwd_cleanup EXIT
+	trap 'exit 130' INT TERM
+	fwd_relay "$name" "$hp" "$vp"
+	echo "127.0.0.1:$hp (tcp) -> $name:$vp   (Ctrl+C to stop; guest port must be published: --auto-ports or -p)"
+	socat "TCP-LISTEN:$hp,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$FWD_SOCK"
+}
+# Starts the namespace half of a forward (unix socket -> 127.0.0.1:VMPORT) in the background;
+# extra args are socat options. FWD_SOCK/FWD_PID are globals, not locals: the caller's EXIT trap
+# (fwd_cleanup) runs after this function's scope is gone. Callers set them to "" and install the
+# trap first; INT/TERM must be turned into a normal exit so that trap always runs.
+fwd_relay() {
+	local name="$1" hp="$2" vp="$3" dir="${XDG_RUNTIME_DIR:-/tmp}/smolws" i
+	shift 3
+	command -v socat >/dev/null || die "socat missing: sudo apt install socat"
+	FWD_SOCK="$dir/fwd-$VAULT-$name-$hp.sock"
+	mkdir -p "$dir"; chmod 700 "$dir"
+	# Ask for the password now (if needed), not while the relay below starts in the background.
+	sudo -n true 2>/dev/null || sudo -v
+	sudo ip netns exec "$NETNS" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+		socat "$@" "UNIX-LISTEN:$FWD_SOCK,fork,unlink-early,mode=600" "TCP:127.0.0.1:$vp" &
+	FWD_PID=$!
+	for i in $(seq 50); do [ -S "$FWD_SOCK" ] && break; sleep 0.1; done
+	[ -S "$FWD_SOCK" ] || die "namespace relay did not start"
+}
+fwd_cleanup() {
+	[ -z "$FWD_SOCK" ] || rm -f "$FWD_SOCK"
+	[ -z "$FWD_PID" ] || { kill "$FWD_PID" 2>/dev/null; wait "$FWD_PID" 2>/dev/null; } || :
+}
+
+# go-grip in the guest renders PATH (file or folder, relative to /root; default /root) as GitHub-
+# style HTML; a forward on the same port makes it reachable at 127.0.0.1:PORT, opened in the host
+# browser. Nothing runs through X11. go-grip binds the guest's loopback only, which is where
+# --auto-ports publishes from.
+cmd_md() {
+	local usage="usage: $CMD md NAME [-p PORT] [PATH]"
+	[ $# -ge 1 ] || die "$usage"
+	need_unlocked
+	local name="$1" port=6419; shift
+	case "${1:-}" in
+		-p | --port) [ $# -ge 2 ] || die "$usage"; port="$2"; shift 2 ;;
+		--port=*) port="${1#--port=}"; shift ;;
+	esac
+	[ $# -le 1 ] || die "$usage"
+	local path="${1:-.}"
+	[[ "$port" =~ ^[0-9]+$ && "$port" -ge 1024 ]] || die "port must be a number >= 1024 (auto-published): $port"
+	command -v curl >/dev/null || die "curl missing: sudo apt install curl"
+	vm status --name "$name" 2>/dev/null | grep -q ': running' || die "workspace '$name' is not running"
+	! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || die "127.0.0.1:$port is in use; pick another with -p"
+	FWD_SOCK="" FWD_PID="" MD_SOCAT_PID="" MD_NAME="$name" MD_PIDFILE="/run/smolws-md-$$.pid"
+	trap md_cleanup EXIT
+	trap 'exit 130' INT TERM
+	# Quiet: md_open's readiness polling hits the port before go-grip listens; it reports failure itself.
+	fwd_relay "$name" "$port" "$port" -lf /dev/null
+	socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$FWD_SOCK" &
+	MD_SOCAT_PID=$!
+	vm exec --name "$name" --stream -u root -w /root -- sh -c '
+		PATH="/root/.local/bin:/root/go/bin:$PATH"
+		command -v go-grip >/dev/null || { echo "go-grip missing in the guest: GOBIN=/root/.local/bin go install github.com/chrishrb/go-grip@latest" >&2; exit 1; }
+		echo $$ > "$1"
+		exec go-grip -b=false -p "$2" "$3"' sh "$MD_PIDFILE" "$port" "$path" 2>&1 | md_open "$port"
+}
+# Passes go-grip's output through; on its "Starting server: http://localhost:PORT/PAGE" line, waits
+# until the page answers through the forward, then opens it in the host browser.
+md_open() {
+	local line rest url i
+	while IFS= read -r line; do
+		printf '%s\n' "$line" >&2
+		case "$line" in *"Starting server: http://"*) ;; *) continue ;; esac
+		rest="${line#*://}"
+		url="http://127.0.0.1:$1/${rest#*/}"
+		for i in $(seq 50); do curl -sf -o /dev/null --max-time 1 "$url" && break; sleep 0.2; done
+		if ! curl -sf -o /dev/null --max-time 1 "$url"; then
+			echo "smolws: no answer on $url; is the guest port published (--auto-ports)?" >&2
+		elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null; then
+			xdg-open "$url" >/dev/null 2>&1 &
+			echo "smolws: opened $url   (Ctrl+C to stop)" >&2
+		else
+			echo "smolws: open $url   (Ctrl+C to stop)" >&2
+		fi
+	done
+}
+md_cleanup() {
+	guest_kill "$MD_NAME" "$MD_PIDFILE"
+	[ -z "$MD_SOCAT_PID" ] || { kill "$MD_SOCAT_PID" 2>/dev/null; wait "$MD_SOCAT_PID" 2>/dev/null; } || :
+	fwd_cleanup
+}
+
+cmd_shell() {
+	[ $# -eq 1 ] || die "usage: smolws shell NAME"
+	need_unlocked
+	vm status --name "$1" 2>/dev/null | grep -q ': running' || vm start --name "$1" >/dev/null
+	# `smolvm machine shell` always runs /bin/sh (dash on Debian); prefer a bash login shell,
+	# falling back to sh for images without bash (e.g. alpine).
+	vm exec --name "$1" -it -u root -w /root -e TERM="${TERM:-xterm-256color}" -- \
+		sh -c 'command -v bash >/dev/null && exec bash -l; exec sh -l'
+}
+
+# X11 over ssh: the guest needs sshd (X11Forwarding yes) and xauth, and the host a running
+# `smolws forward NAME PORT` to guest port 22. The program runs in a bash login shell so
+# ~/.local/bin etc. are on PATH; ssh joins its args into one string, hence the %q quoting.
+cmd_gui() {
+	local usage="usage: $CMD gui NAME [-p PORT] CMD [ARGS..]"
+	[ $# -ge 1 ] || die "$usage"
+	need_unlocked
+	local name="$1" port="${SMOLWS_SSH_PORT:-2222}"; shift
+	case "${1:-}" in
+		-p | --port) [ $# -ge 2 ] || die "$usage"; port="$2"; shift 2 ;;
+		--port=*) port="${1#--port=}"; shift ;;
+	esac
+	[ $# -ge 1 ] || die "$usage"
+	[[ "$port" =~ ^[0-9]+$ ]] || die "port must be a number: $port"
+	[ -n "${DISPLAY:-}" ] || die "no X display (DISPLAY is unset)"
+	vm status --name "$name" 2>/dev/null | grep -q ': running' || die "workspace '$name' is not running"
+	(exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null ||
+		die "nothing on 127.0.0.1:$port; run in another terminal: $CMD forward $name $port"
+	local alias="smolws-$name"
+	[ "$VAULT" = default ] || alias="smolws-$VAULT-$name"
+	ssh -X -p "$port" -o HostKeyAlias="$alias" -o StrictHostKeyChecking=accept-new root@127.0.0.1 \
+		"exec bash -lc 'exec \"\$0\" \"\$@\"' $(printf '%q ' "$@")"
+}
+
+# Guest tcpdump -> host. `exec --stream` is required: plain exec holds all output until exit.
+# FILTER words are a tcpdump expression (e.g. `port 443`, `not port 22`).
+cmd_capture() {
+	local usage="usage: $CMD capture NAME [-i IFACE] [TCPDUMP FILTER..]"
+	[ $# -ge 1 ] || die "$usage"
+	need_unlocked
+	local name="$1" iface=eth0; shift
+	case "${1:-}" in
+		-i | --interface) [ $# -ge 2 ] || die "$usage"; iface="$2"; shift 2 ;;
+		--interface=*) iface="${1#--interface=}"; shift ;;
+	esac
+	vm status --name "$name" 2>/dev/null | grep -q ': running' || die "workspace '$name' is not running"
+	local viewer=(cat)
+	if [ -t 1 ]; then
+		command -v wireshark >/dev/null || die "wireshark missing (or redirect stdout: $CMD capture $name > x.pcap)"
+		# dumpcap is root:wireshark 0754 on Debian. A fresh `usermod -aG` is not in this
+		# session's groups yet; sg picks it up without a re-login (plain `sg` may be ast-grep).
+		if id -nG | grep -qw wireshark; then
+			viewer=(wireshark -k -i -)
+		elif id -nG "$USER" | grep -qw wireshark; then
+			viewer=(/usr/bin/sg wireshark -c 'exec wireshark -k -i -')
+		else
+			die "not in group wireshark: sudo usermod -aG wireshark $USER"
+		fi
+	fi
+	# tcpdump keeps running in the guest when the host side goes away; kill it by pidfile on exit.
+	CAP_NAME="$name" CAP_PIDFILE="/run/smolws-capture-$$.pid"
+	trap 'guest_kill "$CAP_NAME" "$CAP_PIDFILE"' EXIT
+	trap 'exit 130' INT TERM
+	local st=0
+	vm exec --name "$name" --stream -u root -- sh -c '
+		command -v tcpdump >/dev/null || { echo "tcpdump missing in the guest: apt-get install -y tcpdump" >&2; exit 1; }
+		p="$1" i="$2"; shift 2; echo $$ > "$p"
+		exec tcpdump -i "$i" -U -w - "$@"' sh "$CAP_PIDFILE" "$iface" "$@" | "${viewer[@]}" || st=$?
+	# 141 = SIGPIPE: the viewer (Wireshark) was closed first, which is the normal way to stop.
+	[ "$st" = 141 ] && st=0
+	return "$st"
+}
+# Programs started by `exec --stream` keep running in the guest when the host side goes away.
+guest_kill() {
+	vm exec --name "$1" -u root -- sh -c '[ -f "$1" ] && kill "$(cat "$1")" 2>/dev/null; rm -f "$1"' \
+		sh "$2" >/dev/null 2>&1 || :
+}
+
+# Prints the leading comment block after the shebang and SPDX lines, up to the first code line.
+usage() { sed -n '3,/^[^#]/{/^#/p}' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+	local vault="${SMOLWS_VAULT:-default}"
+	if [ "${1:-}" = -V ]; then
+		[ $# -ge 2 ] || die "usage: smolws -V VAULT COMMAND"
+		vault="$2"; shift 2
+	fi
+	use_vault "$vault"
+	[ $# -ge 1 ] || { usage; exit 1; }
+	local sub="$1"; shift
+	case "$sub" in
+		vaults) cmd_vaults ;;
+		init) cmd_init "$@" ;;
+		unlock | open) cmd_unlock ;;
+		lock | close) cmd_lock ;;
+		status) cmd_status ;;
+		grow) cmd_grow "$@" ;;
+		passwd) cmd_passwd ;;
+		new) cmd_new "$@" ;;
+		shell | sh) cmd_shell "$@" ;;
+		forward | fwd) cmd_forward "$@" ;;
+		gui | x) cmd_gui "$@" ;;
+		md) cmd_md "$@" ;;
+		capture | cap) cmd_capture "$@" ;;
+		-h | --help | help) usage ;;
+		*) need_unlocked; vm "$sub" "$@" ;;
+	esac
+}
+
+# Everything above is only definitions; bash has parsed the whole file before main runs, so
+# editing this script (git pull) while a long `smolws shell` is open cannot break that session.
+main "$@"; exit
