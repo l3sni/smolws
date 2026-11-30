@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds smolws-gui and attaches the release bundle to the GitHub release of a v* tag,
+# creating the release if it does not exist yet. Run it by hand to rebuild an existing tag.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and attach to its release (e.g. v0.1.0)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Debian 12 has glibc 2.36, so the binary runs on any distribution at least that new.
+    container: debian:bookworm
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gui
+
+      - name: Check the tag matches gui/Cargo.toml
+        run: |
+          have=$(sed -n 's/^version = "\(.*\)"$/\1/p' gui/Cargo.toml | head -1)
+          [ "${TAG#v}" = "$have" ] || { echo "::error::tag $TAG, but gui/Cargo.toml has version $have"; exit 1; }
+
+      - name: Build
+        run: cargo build --release --locked --manifest-path gui/Cargo.toml
+
+      - name: Package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          name="smolws-${TAG#v}-x86_64-linux"
+          mkdir -p "dist/$name"
+          git archive HEAD smolws smolws-netns smolws-netns.service LICENSE README.md gui/smolws-gui.desktop |
+            tar -x -C "dist/$name"
+          mv "dist/$name/gui/smolws-gui.desktop" "dist/$name/"
+          rmdir "dist/$name/gui"
+          install -m 755 gui/target/release/smolws-gui "dist/$name/smolws-gui"
+          cd dist
+          tar --owner=0 --group=0 -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "Needs glibc $(objdump -T "$name/smolws-gui" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | cut -d_ -f2) or newer" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+
+      - name: Attach to the release
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "smolws ${TAG#v}" --generate-notes
+          gh release upload "$TAG" dist/* --clobber
