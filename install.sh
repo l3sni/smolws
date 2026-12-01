@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Installs the latest smolws release:
 #   curl -fsSL https://raw.githubusercontent.com/l3sni/smolws/main/install.sh | sh
+# and removes it again (your vaults and smolvm stay):
+#   curl -fsSL https://raw.githubusercontent.com/l3sni/smolws/main/install.sh | sh -s -- --uninstall
 #
 # Settings (environment):
 #   SMOLWS_VERSION=v0.1.1   a specific release instead of the latest
 #   SMOLWS_PREFIX=DIR       where smolws and smolws-gui go (default ~/.local: bin/, share/applications/)
 #   SMOLWS_VPN_IF=NAME      WireGuard interface for the kill switch (default wg0), saved in a drop-in
 #   SMOLWS_NO_SYSTEM=1      skip the sudo part (smolws-netns and its systemd service)
-#   SMOLWS_DRY_RUN=1        print the sudo commands instead of running them
+#   SMOLWS_DRY_RUN=1        print the sudo commands instead of running them; with --uninstall, every removal
 #
 # Everything runs inside main, called on the last line, so a truncated download runs nothing.
 set -eu
@@ -34,7 +36,60 @@ glibc_version() {
 	echo $((${v%% *} * 100 + ${v#* }))
 }
 
-main() {
+# Removes a file this script installed; a symlink (a git checkout's smolws, say) is left alone.
+remove() {
+	if [ -L "$1" ]; then
+		say "left $1 alone: it is a symlink, not a file this script installed"
+	elif [ -e "$1" ]; then
+		if [ "${SMOLWS_DRY_RUN:-}" = 1 ]; then
+			printf '  would remove: %s\n' "$1"
+		else
+			rm -f "$1"
+			say "removed $1"
+		fi
+	fi
+}
+
+uninstall() {
+	prefix="${SMOLWS_PREFIX:-$HOME/.local}"
+	system=0
+	if [ "${SMOLWS_NO_SYSTEM:-}" != 1 ] &&
+		{ [ -e /etc/systemd/system/smolws-netns.service ] || [ -e /usr/local/sbin/smolws-netns ]; }; then
+		system=1
+		# Stopping the service deletes the namespace the workspaces' network lives in. Check before
+		# removing anything, so a refusal leaves the install whole.
+		if command -v pgrep >/dev/null && pgrep -f '_boot-vm' >/dev/null; then
+			die "workspaces are running; lock your vaults (smolws lock) first, nothing was removed"
+		fi
+	fi
+
+	remove "$prefix/bin/smolws"
+	remove "$prefix/bin/smolws-gui"
+	remove "$prefix/share/applications/smolws-gui.desktop"
+	autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/smolws-gui.desktop"
+	if [ -e "$autostart" ] && grep -q smolws-gui "$autostart"; then
+		remove "$autostart"
+	fi
+
+	if [ "$system" = 1 ]; then
+		say "removing smolws-netns and its service (needs sudo)"
+		# Stop first: the unit's ExecStop runs smolws-netns down, which needs the script.
+		if systemctl is-enabled --quiet smolws-netns 2>/dev/null || systemctl is-active --quiet smolws-netns 2>/dev/null; then
+			priv systemctl disable --now smolws-netns
+		fi
+		priv rm -f /etc/systemd/system/smolws-netns.service /usr/local/sbin/smolws-netns
+		priv rm -rf /etc/systemd/system/smolws-netns.service.d
+		priv systemctl daemon-reload
+	elif [ "${SMOLWS_NO_SYSTEM:-}" = 1 ]; then
+		say "skipped smolws-netns (SMOLWS_NO_SYSTEM=1)"
+	fi
+
+	data="${SMOLWS_HOME:-$HOME/.local/share/smolws}"
+	[ ! -d "$data" ] || say "kept your vaults in $data; to delete them, lock them and remove that folder yourself"
+	say "uninstalled; smolvm itself is still installed"
+}
+
+install_release() {
 	[ "$(uname -s)" = Linux ] || die "smolws needs Linux"
 	[ "$(uname -m)" = x86_64 ] || die "the release has x86_64 binaries only; build from source on $(uname -m)"
 	for c in curl tar sha256sum install; do
@@ -100,6 +155,14 @@ main() {
 	[ -z "$missing" ] || say "still needed:$missing (smolvm: curl -sSL https://smolmachines.com/install.sh | bash -s -- --no-modify-path)"
 	case ":$PATH:" in *":$prefix/bin:"*) ;; *) say "add $prefix/bin to your PATH" ;; esac
 	say "done: $tag. Next: smolws init 25G && smolws new dev --net && smolws shell dev"
+}
+
+main() {
+	case "${1:-}" in
+		"") install_release ;;
+		--uninstall) uninstall ;;
+		*) die "unknown option '$1' (the only option is --uninstall)" ;;
+	esac
 }
 
 main "$@"

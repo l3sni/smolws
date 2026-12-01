@@ -36,6 +36,17 @@ them, `SMOLWS_NO_SYSTEM=1` skips them, `SMOLWS_VPN_IF` sets the WireGuard interf
 `SMOLWS_VERSION=v0.1.1` installs a specific release. If the service already runs, the script leaves
 it running and says how to restart it.
 
+To remove smolws again:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/l3sni/smolws/main/install.sh | sh -s -- --uninstall
+```
+
+It removes `smolws`, `smolws-gui`, their desktop and autostart entries, and the `smolws-netns`
+service. It refuses while a workspace runs, because stopping the service cuts their network, so
+lock your vaults first. Your vaults and smolvm stay; delete `~/.local/share/smolws` yourself if you
+want the data gone. `SMOLWS_DRY_RUN=1` lists everything it would remove.
+
 To do it by hand, the [latest release](https://github.com/l3sni/smolws/releases/latest) has
 `smolws-VERSION-x86_64-linux.tar.gz`: the scripts, the systemd unit, a prebuilt `smolws-gui` for
 x86_64 Linux (glibc 2.35 or newer), its desktop file, this README and the license. GitHub Actions
