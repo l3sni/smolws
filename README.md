@@ -45,12 +45,14 @@ curl -fsSL https://raw.githubusercontent.com/l3sni/smolws/main/install.sh | sh -
 It removes `smolws`, `smolws-gui`, their desktop and autostart entries, and the `smolws-netns`
 service. It refuses while a workspace runs, because stopping the service cuts their network, so
 lock your vaults first. Your vaults and smolvm stay; delete `~/.local/share/smolws` yourself if you
-want the data gone. `SMOLWS_DRY_RUN=1` lists everything it would remove.
+want the data gone. `SMOLWS_DRY_RUN=1` lists everything it would remove. The release bundle has
+`install.sh` too, so `sh install.sh --uninstall` also works offline from an unpacked download.
 
 To do it by hand, the [latest release](https://github.com/l3sni/smolws/releases/latest) has
-`smolws-VERSION-x86_64-linux.tar.gz`: the scripts, the systemd unit, a prebuilt `smolws-gui` for
-x86_64 Linux (glibc 2.35 or newer), its desktop file, this README and the license. GitHub Actions
-builds it from the tagged source. With curl, which follows `releases/latest` to the newest tag:
+`smolws-VERSION-x86_64-linux.tar.gz`: the scripts (including `install.sh`), the systemd unit, a
+prebuilt `smolws-gui` for x86_64 Linux (glibc 2.35 or newer), its desktop file, this README and the
+license. GitHub Actions builds it from the tagged source. With curl, which follows `releases/latest`
+to the newest tag:
 
 ```bash
 tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/l3sni/smolws/releases/latest); tag=${tag##*/}

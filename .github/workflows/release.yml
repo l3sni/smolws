@@ -55,7 +55,7 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           name="smolws-${TAG#v}-x86_64-linux"
           mkdir -p "dist/$name"
-          git archive HEAD smolws smolws-netns smolws-netns.service LICENSE README.md gui/smolws-gui.desktop |
+          git archive HEAD smolws smolws-netns smolws-netns.service install.sh LICENSE README.md gui/smolws-gui.desktop |
             tar -x -C "dist/$name"
           mv "dist/$name/gui/smolws-gui.desktop" "dist/$name/"
           rmdir "dist/$name/gui"
