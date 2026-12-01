@@ -17,9 +17,30 @@ else: LAN, host services, Tailscale and any traffic outside the VPN (a kill swit
 - smolvm: `curl -sSL https://smolmachines.com/install.sh | bash -s -- --no-modify-path`
 - A WireGuard interface carrying the default route (default name `wg0`)
 - `sudo` for `cryptsetup`, `mount` and entering the namespace
-- For the desktop app: Rust 1.88 or newer to build it; a system tray that speaks
-  StatusNotifierItem (KDE Plasma, or GNOME with the AppIndicator extension) to run it in the
-  background
+- For the desktop app: a system tray that speaks StatusNotifierItem (KDE Plasma, or GNOME with the
+  AppIndicator extension) to run it in the background; Rust 1.88 or newer only to build it from
+  source
+
+## Download
+
+The [latest release](https://github.com/l3sni/smolws/releases/latest) has
+`smolws-VERSION-x86_64-linux.tar.gz`: the scripts, the systemd unit, a prebuilt `smolws-gui` for
+x86_64 Linux (glibc 2.35 or newer), its desktop file, this README and the license. GitHub Actions
+builds it from the tagged source. With the GitHub CLI:
+
+```bash
+gh release download -R l3sni/smolws -p 'smolws-*-x86_64-linux.tar.gz*'
+sha256sum -c smolws-*-x86_64-linux.tar.gz.sha256
+tar -xzf smolws-*-x86_64-linux.tar.gz && cd smolws-*-x86_64-linux
+```
+
+Then run the install steps below from that folder. For the desktop app, install the prebuilt
+binary instead of building it:
+
+```bash
+install -Dm755 smolws-gui ~/.local/bin/smolws-gui
+install -Dm644 smolws-gui.desktop ~/.local/share/applications/smolws-gui.desktop
+```
 
 ## Install
 
@@ -37,7 +58,7 @@ For another WireGuard interface name, add a drop-in (`sudo systemctl edit smolws
 Environment=SMOLWS_VPN_IF=wg1
 ```
 
-### Desktop app
+### Desktop app from source
 
 ```bash
 cd gui
