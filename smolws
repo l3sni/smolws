@@ -280,7 +280,7 @@ cmd_forward() {
 # (fwd_cleanup) runs after this function's scope is gone. Callers set them to "" and install the
 # trap first; INT/TERM must be turned into a normal exit so that trap always runs.
 fwd_relay() {
-	local name="$1" hp="$2" vp="$3" dir="${XDG_RUNTIME_DIR:-/tmp}/smolws" i
+	local name="$1" hp="$2" vp="$3" dir="${XDG_RUNTIME_DIR:-/tmp}/smolws"
 	shift 3
 	command -v socat >/dev/null || die "socat missing: sudo apt install socat"
 	FWD_SOCK="$dir/fwd-$VAULT-$name-$hp.sock"
@@ -290,9 +290,10 @@ fwd_relay() {
 	sudo ip netns exec "$NETNS" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
 		socat "$@" "UNIX-LISTEN:$FWD_SOCK,fork,unlink-early,mode=600" "TCP:127.0.0.1:$vp" &
 	FWD_PID=$!
-	for i in $(seq 50); do [ -S "$FWD_SOCK" ] && break; sleep 0.1; done
+	for _ in $(seq 50); do [ -S "$FWD_SOCK" ] && break; sleep 0.1; done
 	[ -S "$FWD_SOCK" ] || die "namespace relay did not start"
 }
+# shellcheck disable=SC2329 # called from the EXIT traps of forward and md
 fwd_cleanup() {
 	[ -z "$FWD_SOCK" ] || rm -f "$FWD_SOCK"
 	[ -z "$FWD_PID" ] || { kill "$FWD_PID" 2>/dev/null; wait "$FWD_PID" 2>/dev/null; } || :
@@ -324,6 +325,7 @@ cmd_md() {
 	fwd_relay "$name" "$port" "$port" -lf /dev/null
 	socat "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$FWD_SOCK" &
 	MD_SOCAT_PID=$!
+	# shellcheck disable=SC2016 # the script runs in the guest, which expands it
 	vm exec --name "$name" --stream -u root -w /root -- sh -c '
 		PATH="/root/.local/bin:/root/go/bin:$PATH"
 		command -v go-grip >/dev/null || { echo "go-grip missing in the guest: GOBIN=/root/.local/bin go install github.com/chrishrb/go-grip@latest" >&2; exit 1; }
@@ -333,13 +335,13 @@ cmd_md() {
 # Passes go-grip's output through; on its "Starting server: http://localhost:PORT/PAGE" line, waits
 # until the page answers through the forward, then opens it in the host browser.
 md_open() {
-	local line rest url i
+	local line rest url
 	while IFS= read -r line; do
 		printf '%s\n' "$line" >&2
 		case "$line" in *"Starting server: http://"*) ;; *) continue ;; esac
 		rest="${line#*://}"
 		url="http://127.0.0.1:$1/${rest#*/}"
-		for i in $(seq 50); do curl -sf -o /dev/null --max-time 1 "$url" && break; sleep 0.2; done
+		for _ in $(seq 50); do curl -sf -o /dev/null --max-time 1 "$url" && break; sleep 0.2; done
 		if ! curl -sf -o /dev/null --max-time 1 "$url"; then
 			echo "smolws: no answer on $url; is the guest port published (--auto-ports)?" >&2
 		elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null; then
@@ -350,6 +352,7 @@ md_open() {
 		fi
 	done
 }
+# shellcheck disable=SC2329 # called from md's EXIT trap
 md_cleanup() {
 	guest_kill "$MD_NAME" "$MD_PIDFILE"
 	[ -z "$MD_SOCAT_PID" ] || { kill "$MD_SOCAT_PID" 2>/dev/null; wait "$MD_SOCAT_PID" 2>/dev/null; } || :
@@ -420,6 +423,7 @@ cmd_capture() {
 	trap 'guest_kill "$CAP_NAME" "$CAP_PIDFILE"' EXIT
 	trap 'exit 130' INT TERM
 	local st=0
+	# shellcheck disable=SC2016 # the script runs in the guest, which expands it
 	vm exec --name "$name" --stream -u root -- sh -c '
 		command -v tcpdump >/dev/null || { echo "tcpdump missing in the guest: apt-get install -y tcpdump" >&2; exit 1; }
 		p="$1" i="$2"; shift 2; echo $$ > "$p"
@@ -429,6 +433,7 @@ cmd_capture() {
 	return "$st"
 }
 # Programs started by `exec --stream` keep running in the guest when the host side goes away.
+# shellcheck disable=SC2329,SC2016 # called from traps; the sh -c script runs in the guest
 guest_kill() {
 	vm exec --name "$1" -u root -- sh -c '[ -f "$1" ] && kill "$(cat "$1")" 2>/dev/null; rm -f "$1"' \
 		sh "$2" >/dev/null 2>&1 || :
