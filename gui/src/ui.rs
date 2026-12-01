@@ -593,10 +593,11 @@ impl App {
             Action::Stop(..) => ("Stop", false),
             Action::Delete(..) => ("Delete", true),
             Action::Lock(_) => ("Lock", false),
+            Action::PruneAll(..) => ("Remove", true),
             _ => ("Confirm", false),
         };
         let go = labeled(Icon::Alert, verb, SURFACE).style(if destructive { danger } else { primary });
-        container(
+        let bar = container(
             row![
                 text(action.confirm().unwrap_or_default()).size(14).color(INK),
                 space::horizontal(),
@@ -615,9 +616,16 @@ impl App {
             background: Some((if destructive { DANGER_TINT } else { BRASS_TINT }).into()),
             border: radius(8.0),
             ..container::Style::default()
-        })
-        .padding([0, 28])
-        .into()
+        });
+        // A second .padding() on the same container would replace the first; the inset needs its own.
+        container(bar)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 28.0,
+                bottom: 14.0,
+                left: 28.0,
+            })
+            .into()
     }
 
     // ----- body -----
