@@ -39,7 +39,7 @@ jobs:
             tar -xJ --strip-components=1 -C "$RUNNER_TEMP" "shellcheck-$SHELLCHECK_VERSION/shellcheck"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/shellcheck" --version
-      - run: shellcheck smolws smolws-netns
+      - run: shellcheck smolws smolws-netns install.sh
 
   gitleaks:
     runs-on: ubuntu-latest

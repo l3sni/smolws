@@ -23,7 +23,20 @@ else: LAN, host services, Tailscale and any traffic outside the VPN (a kill swit
 
 ## Download
 
-The [latest release](https://github.com/l3sni/smolws/releases/latest) has
+The install script downloads the latest release and checks its sha256. It installs `smolws` and
+`smolws-gui` into `~/.local/bin`, then installs and starts the `smolws-netns` service with sudo:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/l3sni/smolws/main/install.sh | sh
+```
+
+[install.sh](install.sh) is short enough to read first. Settings go before `sh`, as in
+`curl ... | SMOLWS_VPN_IF=wg1 sh`: `SMOLWS_DRY_RUN=1` prints the sudo commands instead of running
+them, `SMOLWS_NO_SYSTEM=1` skips them, `SMOLWS_VPN_IF` sets the WireGuard interface, and
+`SMOLWS_VERSION=v0.1.1` installs a specific release. If the service already runs, the script leaves
+it running and says how to restart it.
+
+To do it by hand, the [latest release](https://github.com/l3sni/smolws/releases/latest) has
 `smolws-VERSION-x86_64-linux.tar.gz`: the scripts, the systemd unit, a prebuilt `smolws-gui` for
 x86_64 Linux (glibc 2.35 or newer), its desktop file, this README and the license. GitHub Actions
 builds it from the tagged source. With curl, which follows `releases/latest` to the newest tag:
