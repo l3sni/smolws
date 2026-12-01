@@ -26,7 +26,17 @@ else: LAN, host services, Tailscale and any traffic outside the VPN (a kill swit
 The [latest release](https://github.com/l3sni/smolws/releases/latest) has
 `smolws-VERSION-x86_64-linux.tar.gz`: the scripts, the systemd unit, a prebuilt `smolws-gui` for
 x86_64 Linux (glibc 2.35 or newer), its desktop file, this README and the license. GitHub Actions
-builds it from the tagged source. With the GitHub CLI:
+builds it from the tagged source. With curl, which follows `releases/latest` to the newest tag:
+
+```bash
+tag=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/l3sni/smolws/releases/latest); tag=${tag##*/}
+f=smolws-${tag#v}-x86_64-linux.tar.gz
+curl -fsSLO "https://github.com/l3sni/smolws/releases/download/$tag/$f"
+curl -fsSLO "https://github.com/l3sni/smolws/releases/download/$tag/$f.sha256"
+sha256sum -c "$f.sha256" && tar -xzf "$f" && cd "${f%.tar.gz}"
+```
+
+Or with the GitHub CLI:
 
 ```bash
 gh release download -R l3sni/smolws -p 'smolws-*-x86_64-linux.tar.gz*'
